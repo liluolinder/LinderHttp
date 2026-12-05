@@ -112,7 +112,10 @@ public class TlsOptions {
             case None => TlsClientConfig()
         }
         match (mode) {
-            case TlsMode.System => config.verifyMode = Default
+            case TlsMode.System =>
+                // stdx 的 Default 已通过 SystemRootCerts 读系统根证书；
+                // 不要在 app 运行期 spawn PowerShell 导出（Windows 子系统下会卡住首请求）。
+                config.verifyMode = Default
             case TlsMode.TrustAll => config.verifyMode = TrustAll
             case TlsMode.CustomCa =>
                 let pem = caPem.getOrThrow()
@@ -164,5 +167,127 @@ public class TlsOptions {
             target.serverName = source.serverName
         }
         target
+    }
+}
+
+/* -------------------------------------------------- 系统根证书 */
+
+/**
+ * 系统根证书链（进程内缓存）。
+ *
+ * 默认 TLS 模式从操作系统证书库读取根证书：
+ *   - Windows：LocalMachine\Root + CurrentUser\Root；
+ *   - macOS：SystemRootCertificates + System 钥匙串；
+ *   - Linux：发行版 CA bundle。
+ *
+ * 这样用户把公司 CA / 抓包代理根证书装进系统后，应用直接可用；读取失败时
+ * 退回 stdx 默认 CA 校验，不影响正常使用。
+ */
+private let systemCaMutex = Mutex()
+private var systemCaChainCache: ?Array<Certificate> = None
+private var systemCaResolved = false
+
+private func systemCaChain(): ?Array<Certificate> {
+    synchronized(systemCaMutex) {
+        if (!systemCaResolved) {
+            systemCaChainCache = decodeCaChain(loadSystemCaPem())
+            systemCaResolved = true
+        }
+    }
+    systemCaChainCache
+}
+
+/** 诊断用：当前进程读到的系统根证书数量（0 = 读取失败/退回默认 CA）。 */
+public func systemTrustCaCount(): Int64 {
+    match (systemCaChain()) {
+        case Some(chain) => chain.size
+        case None => 0
+    }
+}
+
+private func decodeCaChain(pem: ?String): ?Array<Certificate> {
+    match (pem) {
+        case Some(text) =>
+            try {
+                let decoded = X509Certificate.decodeFromPem(text)
+                if (decoded.isEmpty()) {
+                    return None
+                }
+                let chain = ArrayList<Certificate>()
+                for (certificate in decoded) {
+                    chain.add(certificate)
+                }
+                chain.toArray()
+            } catch (_: Exception) {
+                None
+            }
+        case None => None
+    }
+}
+
+private func loadSystemCaPem(): ?String {
+    if (runningOnWindows()) {
+        let script = "$ErrorActionPreference='SilentlyContinue'; " +
+            "$seen=@{}; " +
+            "Get-ChildItem 'Cert:\\LocalMachine\\Root','Cert:\\CurrentUser\\Root' | " +
+            "ForEach-Object { " +
+            "$b=[Convert]::ToBase64String($_.RawData,[Base64FormattingOptions]::InsertLineBreaks); " +
+            "if(-not $seen.ContainsKey($b)){ $seen[$b]=$true; " +
+            "'-----BEGIN CERTIFICATE-----'; $b; '-----END CERTIFICATE-----' } }"
+        let fromWindowsPowerShell = runText("powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command", script])
+        if (!fromWindowsPowerShell.isEmpty()) {
+            return fromWindowsPowerShell
+        }
+        let fromPwsh = runText("pwsh.exe",
+            ["-NoProfile", "-NonInteractive", "-Command", script])
+        if (!fromPwsh.isEmpty()) {
+            return fromPwsh
+        }
+    }
+
+    let macRoots = runText("/usr/bin/security",
+        ["find-certificate", "-a", "-p",
+            "/System/Library/Keychains/SystemRootCertificates.keychain"])
+    let macSystem = runText("/usr/bin/security",
+        ["find-certificate", "-a", "-p", "/Library/Keychains/System.keychain"])
+    let macDefault = runText("/usr/bin/security", ["find-certificate", "-a", "-p"])
+    let macCombined = macRoots + "\n" + macSystem + "\n" + macDefault
+    if (macCombined.contains("BEGIN CERTIFICATE")) {
+        return macCombined
+    }
+
+    for (path in ["/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"]) {
+        try {
+            let text = String.fromUtf8(File.readFrom(Path(path)))
+            if (text.contains("BEGIN CERTIFICATE")) {
+                return text
+            }
+        } catch (_: Exception) {
+            ()
+        }
+    }
+    None
+}
+
+private func runningOnWindows(): Bool {
+    match (getVariable("OS")) {
+        case Some(value) => value.toAsciiLower().contains("windows")
+        case None => false
+    }
+}
+
+private func runText(command: String, args: Array<String>): String {
+    try {
+        let (code, stdout, _) = executeWithOutput(command, args)
+        if (code != 0) {
+            return ""
+        }
+        String.fromUtf8(stdout)
+    } catch (_: Exception) {
+        ""
     }
 }

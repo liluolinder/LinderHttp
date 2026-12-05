@@ -106,7 +106,7 @@ try (client = HttpClientBuilder().build()) {
 | 行为 | `followRedirects(Bool)`、`bodyBufferLimit(Int64)`、`acceptCompression(Bool)` |
 | 请求头 | `defaultHeaders(Headers)`、`header(name, value)`、`userAgent(String)` |
 | TLS | `tls(TlsOptions)`、`trustAllCertificates()` |
-| 代理 | `proxy(http, https)`、`httpProxy(String)`、`httpsProxy(String)`、`useEnvironmentProxy(Bool)` |
+| 代理 | `proxy(http, https)`、`httpProxy(String)`、`httpsProxy(String)`、`useEnvironmentProxy(Bool)`、`useSystemProxy(Bool)` |
 | 连接池 | `pool(PoolOptions)`、`maxConnectionsPerHost(Int64)` |
 | 重试 | `retry(RetryPolicy)`、`noRetry()` |
 | 其它 | `cookies(Bool)`、`http2(Http2Options)`、`listener(EventListener)`、`intercept(Interceptor)` |
@@ -268,7 +268,7 @@ let client = HttpClientBuilder().healthPolicy(health).build()
 
 `timeouts`、`followRedirects`、`defaultHeaders`、`tls`、`pool`、`retry`、`http2`、
 `bodyBufferLimit`、`acceptCompression`、`compensateTargetDecoding`、`transportLogLevel`、
-`httpProxy`、`httpsProxy`、`useEnvironmentProxy`、`cookiesEnabled`、`userAgent`、`copy()`。
+`httpProxy`、`httpsProxy`、`useEnvironmentProxy`、`useSystemProxy`、`cookiesEnabled`、`userAgent`、`copy()`。
 
 ---
 

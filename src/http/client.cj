@@ -758,7 +758,9 @@ public class HttpClientBuilder {
         target.health = config.health.copy()
         target.httpProxy = config.httpProxy
         target.httpsProxy = config.httpsProxy
-        target.useEnvironmentProxy = config.useEnvironmentProxy
+        target.useEnvironmentProxy = config
+            .useEnvironmentProxy
+        target.useSystemProxy = config.useSystemProxy
         target.cookiesEnabled = config.cookiesEnabled
         target.userAgent = config.userAgent
         builder
@@ -843,6 +845,12 @@ public class HttpClientBuilder {
         this
     }
 
+    /** 是否跟随操作系统静态代理（默认 true）。显式 proxy/noProxy 优先。 */
+    public func useSystemProxy(value: Bool): HttpClientBuilder {
+        configValue.useSystemProxy = value
+        this
+    }
+
     /**
      * 关掉"请求目标百分号补偿"。
      *
@@ -854,11 +862,12 @@ public class HttpClientBuilder {
         this
     }
 
-    /** 完全不走代理（也忽略 `http_proxy` 等环境变量）。 */
+    /** 完全不走代理（也忽略 `http_proxy` 等环境变量和系统代理）。 */
     public func noProxy(): HttpClientBuilder {
         configValue.httpProxy = None
         configValue.httpsProxy = None
         configValue.useEnvironmentProxy = false
+        configValue.useSystemProxy = false
         this
     }
 
@@ -942,7 +951,24 @@ public class HttpClientBuilder {
         for (interceptor in interceptorList) {
             interceptors.add(interceptor)
         }
-        HttpClient(configValue.copy(), listenerValue, interceptors)
+        // 系统代理只在“没有显式代理、也没有环境变量代理”时兜底：
+        // effectiveSystemProxy 内部会先检查 HTTP_PROXY 等环境变量。
+        let config = configValue.copy()
+        if (config.useSystemProxy && config.httpProxy.isNone() &&
+            config.httpsProxy.isNone()) {
+            let systemProxy = effectiveSystemProxy()
+            if (!systemProxy.http.isEmpty()) {
+                config.httpProxy = Some(systemProxy.http)
+            }
+            if (!systemProxy.https.isEmpty()) {
+                config.httpsProxy = Some(systemProxy.https)
+            }
+            if (!systemProxy.isEmpty()) {
+                // 走代理时请求目标应原样转发，不能为直连做百分号补偿
+                config.compensateTargetDecoding = false
+            }
+        }
+        HttpClient(config, listenerValue, interceptors)
     }
 }
 
@@ -1225,28 +1251,98 @@ internal func buildTransportClient(config: ClientConfig, host: String): Client {
         builder.initialWindowSize(config.http2.initialWindowSize)
         builder.headerTableSize(config.http2.headerTableSize)
     }
-    match (config.httpProxy) {
-        case Some(value) => builder.httpProxy(value)
+    // 代理：LinderHttp 自己建 CONNECT 隧道，不把代理交给 stdx。
+    // stdx 1.2.1.1 的 CONNECT 请求行缺少目标端口（只有 host），部分代理会按 80 端口
+    // 建隧道，导致 HTTPS 请求全部挂住/失败；这里显式发 `CONNECT host:port`。
+    let explicitProxy = match (config.httpsProxy) {
+        case Some(value) => Some(value)
+        case None => config.httpProxy
+    }
+    match (explicitProxy) {
+        case Some(proxy) =>
+            builder.connector(proxyTunnelConnector(proxy, host, config.timeouts.connect))
         case None =>
             if (!config.useEnvironmentProxy) {
                 builder.noProxy()
             }
-    }
-    match (config.httpsProxy) {
-        case Some(value) => builder.httpsProxy(value)
-        case None => ()
-    }
-    if (let Some(connectTimeout) <- config.timeouts.connect) {
-        // 自定义 connector 是 stdx 里唯一能表达「建连超时」的位置
-        let connector = {
-            address: SocketAddress =>
-            let socket = TcpSocket(address)
-            socket.connect(timeout: connectTimeout)
-            socket
-        }
-        builder.connector(connector)
+            if (let Some(connectTimeout) <- config.timeouts.connect) {
+                // 自定义 connector 是 stdx 里唯一能表达「建连超时」的位置
+                let connector = {
+                    address: SocketAddress =>
+                    let socket = TcpSocket(address)
+                    socket.connect(timeout: connectTimeout)
+                    socket
+                }
+                builder.connector(connector)
+            }
     }
     builder.build()
+}
+
+/**
+ * 通过 HTTP 代理建立 CONNECT 隧道，返回已经连到目标服务器的 socket。
+ *
+ * stdx 的 connector 只拿得到目标 `SocketAddress`，不知道 scheme；这里统一先连代理、
+ * 发 `CONNECT host:port`，再交给 stdx 做 TLS/HTTP。Z-Library 的 API/封面/下载都是
+ * HTTPS，HTTP 明文请求也走隧道（代理通常允许）。
+ */
+private func proxyTunnelConnector(proxy: String, host: String,
+    timeout: ?Duration): (SocketAddress) -> StreamingSocket {
+    {
+        address: SocketAddress =>
+        let parsed = URL.parse(proxy)
+        let proxyHost = parsed.hostName.toString()
+        let proxyPortText = parsed.port.toString()
+        let proxyPort = if (proxyPortText.isEmpty()) {
+            UInt16(80)
+        } else {
+            UInt16(Int64.tryParse(proxyPortText) ?? 80)
+        }
+        let socket = TcpSocket(proxyHost, proxyPort)
+        socket.connect(timeout: timeout)
+        // connector 给的是解析后的 IP，CONNECT 必须用域名（代理按域名分流/SNI）
+        let addressText = address.toString()
+        let colon = addressText.lastIndexOf(":")
+        let targetPort = if (let Some(index) <- colon) {
+            addressText[(index + 1)..]
+        } else {
+            "443"
+        }
+        let target = "${host}:${targetPort}"
+        let connectRequest = "CONNECT ${target} HTTP/1.1\r\n" +
+            "Host: ${target}\r\n" +
+            "Proxy-Connection: Keep-Alive\r\n\r\n"
+        socket.write(connectRequest.toArray())
+        let header = ByteBuffer()
+        let one = Array<Byte>(1, repeat: 0)
+        var a: UInt8 = 0
+        var b: UInt8 = 0
+        var c: UInt8 = 0
+        var d: UInt8 = 0
+        while (true) {
+            let count = socket.read(one)
+            if (count <= 0) {
+                throw ConnectionException("proxy closed before CONNECT response")
+            }
+            let value = one[0]
+            header.write([value])
+            a = b
+            b = c
+            c = d
+            d = value
+            if (a == 13 && b == 10 && c == 13 && d == 10) {
+                break
+            }
+            if (header.bytes().size > 8192) {
+                throw ConnectionException("proxy CONNECT response too large")
+            }
+        }
+        let response = String.fromUtf8(header.bytes())
+        if (!response.startsWith("HTTP/1.1 200") && !response.startsWith("HTTP/1.0 200")) {
+            throw ConnectionException("proxy CONNECT failed: ${response.split("\r\n")[0]}")
+        }
+        socket
+    }
 }
 
 internal func readUpTo(source: InputStream, limit: Int64): Array<Byte> {
@@ -1270,3 +1366,4 @@ internal func sleepSafely(duration: Duration): Unit {
     }
     sleep(duration)
 }
+

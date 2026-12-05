@@ -254,6 +254,13 @@ public class ClientConfig {
     public var httpsProxy: ?String = None
     /** 未显式配置代理时，是否读取 http_proxy / https_proxy 环境变量。 */
     public var useEnvironmentProxy: Bool = true
+    /**
+     * 未显式配置代理、也没有环境变量代理时，是否跟随操作系统静态代理。
+     *
+     * 默认 true：Windows 读 Internet Settings，macOS 读 scutil --proxy，
+     * Linux 读 GNOME gsettings。显式 httpProxy/httpsProxy 或环境变量优先。
+     */
+    public var useSystemProxy: Bool = true
     public var health: HealthPolicy = HealthPolicy.disabled()
     public var cookiesEnabled: Bool = true
     public var userAgent: String = Headers.defaultUserAgent()
@@ -276,6 +283,7 @@ public class ClientConfig {
         clone.httpProxy = httpProxy
         clone.httpsProxy = httpsProxy
         clone.useEnvironmentProxy = useEnvironmentProxy
+        clone.useSystemProxy = useSystemProxy
         clone.health = health.copy()
         clone.cookiesEnabled = cookiesEnabled
         clone.userAgent = userAgent

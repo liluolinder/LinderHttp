@@ -18,6 +18,7 @@ internal import std.random.*
 internal import std.convert.*
 internal import std.env.*
 internal import std.net.*
+internal import std.process.*
 internal import stdx.encoding.json.*
 internal import stdx.encoding.url.{URL, Form}
 internal import stdx.net.tls.*
