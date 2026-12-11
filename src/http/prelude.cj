@@ -42,7 +42,6 @@ internal import stdx.serialization.serialization.DataModel
 internal import stdx.crypto.x509.X509Certificate
 internal import stdx.crypto.common.*
 internal import stdx.log.{LogLevel}
-internal import stdx.logger.SimpleLogger
 /* WebSocket 客户端握手需要默认加密套件实现，必须显式引入该注册包 */
 internal import stdx.crypto.kit.*
 internal import stdx.compress.zlib.*
