@@ -63,10 +63,30 @@ public class HttpLogger {
     /** 日志的落点。默认空流（丢弃）。 */
     private static var currentSink: OutputStream = NullOutputStream()
 
-    /** 当前级别。默认 OFF。 */
+    /** 级别过滤。默认 OFF。 */
     private static var currentLevel: LogLevel = LogLevel.OFF
 
+    /** 显示哪些段。默认全显示。 */
+    private static var currentFields: UInt8 = 15
+
     private init() {}
+
+    /**
+     * 显示哪些段，按位或组合 [LogField] 的常量；默认 [LogField.ALL]。
+     *
+     * 段与段之间没有位置依赖：关掉中间的 `MODULE` 后，剩下几段会直接相邻，
+     * 例如 `TIME | LEVEL` 输出 `[时间][INFO] 消息`。
+     *
+     * 典型用法：接 hilog 时时间戳由系统给，就关掉 `TIME`。
+     */
+    public static mut prop fields: UInt8 {
+        get() {
+            currentFields
+        }
+        set(value) {
+            currentFields = value
+        }
+    }
 
     /**
      * 日志写到哪。给一个 `OutputStream` 即可。
@@ -141,18 +161,53 @@ public class HttpLogger {
 }
 
 /**
+ * 日志行的组成部分，按位或组合后赋给 [HttpLogger.fields]，决定每一段显不显示。
+ *
+ * ```cangjie
+ * HttpLogger.fields = LogField.TIME | LogField.LEVEL   // 只要时间和级别
+ * HttpLogger.fields = LogField.ALL                     // 默认：全显示
+ * HttpLogger.fields = LogField.NONE                    // 只剩纯消息
+ * ```
+ *
+ * 与 `zlibraryAPI4CJ` 的 `LogField` 保持同一套位定义，两个库的日志可以共用
+ * 同一份配置习惯。
+ */
+public class LogField {
+    /** 全都不显示。 */
+    public static const NONE: UInt8 = 0
+
+    /** 时间戳（`2026-12-11 22:41:27.753`）。 */
+    public static const TIME: UInt8 = 1
+
+    /** 库名字（`linder`）。 */
+    public static const LIBRARY: UInt8 = 2
+
+    /** 模块名（`transport` / `pool` / `tls` ...）。 */
+    public static const MODULE: UInt8 = 4
+
+    /** 级别（`INFO` / `ERROR` ...）。 */
+    public static const LEVEL: UInt8 = 8
+
+    /** 全显示（默认）。 */
+    public static const ALL: UInt8 = 15
+
+    private init() {}
+}
+
+/**
  * 本库的 logger 实现：把日志渲染成 `[时间][linder][模块][级别] 消息 key="value"`
  * 写进 [HttpLogger.sink]。
  *
  * 与 `zlibraryAPI4CJ` 的 `ZlibLogger` 保持同一套格式，便于两个库的日志混在
- * 同一个文件/hilog 里时用同一条 grep 规则筛选。
+ * 同一个文件/hilog 里时用同一条 grep 规则筛选；每一段都可以用
+ * [HttpLogger.fields] 关掉（例如时间戳已由 hilog 提供时关 `TIME`）。
  */
 class LinderLogger <: Logger {
 
-    /** 库名字，固定 `linder`（格式方括号第一段）。 */
+    /** 库名字，固定 `linder`。 */
     private static let LIB_NAME: String = "linder"
 
-    /** 模块名（格式方括号第二段，如 `transport` / `pool` / `tls`）。 */
+    /** 模块名（如 `transport` / `pool` / `tls`）。 */
     private let moduleValue: String
 
     /** 实例级别，创建时从 `ClientConfig.transportLogLevel` 带入。 */
@@ -196,21 +251,41 @@ class LinderLogger <: Logger {
         }
     }
 
-    /** 拼成 `[时间][linder][模块][级别] 消息 key="value"`。 */
+    /** 拼成 `[时间][linder][模块][级别] 消息 key="value"`，按 [HttpLogger.fields] 逐段取舍。 */
     private func render(record: LogRecord): String {
-        let sb = StringBuilder("[")
-        sb.append(formatTime(record.time))
-        sb.append("][")
-        sb.append(LIB_NAME)
-        sb.append("][")
-        sb.append(moduleValue)
-        sb.append("][")
-        sb.append(record.level.toString())
-        sb.append("] ")
+        let sb = StringBuilder()
+        if (shows(LogField.TIME)) {
+            sb.append("[")
+            sb.append(formatTime(record.time))
+            sb.append("]")
+        }
+        if (shows(LogField.LIBRARY)) {
+            sb.append("[")
+            sb.append(LIB_NAME)
+            sb.append("]")
+        }
+        if (shows(LogField.MODULE)) {
+            sb.append("[")
+            sb.append(moduleValue)
+            sb.append("]")
+        }
+        if (shows(LogField.LEVEL)) {
+            sb.append("[")
+            sb.append(record.level.toString())
+            sb.append("]")
+        }
+        // 前缀段与消息之间留一个空格；前缀全关时消息直接开头，不留前导空格
+        if (sb.size > 0) {
+            sb.append(" ")
+        }
         sb.append(record.message)
         appendAttrs(sb, record.attrs)
         sb.append("\n")
         sb.toString()
+    }
+
+    private func shows(field: UInt8): Bool {
+        (HttpLogger.fields & field) != 0
     }
 
     /** 时间戳渲染成 `2026-12-11 22:41:27.753`（本地时间，毫秒精度）。 */
